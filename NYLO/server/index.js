@@ -1,0 +1,353 @@
+import "dotenv/config";
+import express from "express";
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import cookieParser from "cookie-parser";
+import helmet from "helmet";
+import cors from "cors";
+import rateLimit from "express-rate-limit";
+import sanitizeHtml from "sanitize-html";
+
+const PORT = Number(process.env.PORT || 4000);
+const MONGODB_URI = process.env.MONGODB_URI;
+const JWT_SECRET = process.env.JWT_SECRET;
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
+const TRUST_PROXY_HOPS = Math.max(0, Number(process.env.TRUST_PROXY_HOPS || 0));
+const SESSION_COOKIE = "nylo_session";
+const COOKIE_AGE = 7 * 24 * 60 * 60 * 1000;
+
+if (!MONGODB_URI || !/^mongodb(?:\+srv)?:\/\//i.test(MONGODB_URI)) throw new Error("Set MONGODB_URI in .env to a valid MongoDB connection URI.");
+if (!JWT_SECRET || Buffer.byteLength(JWT_SECRET, "utf8") < 32) throw new Error("Set JWT_SECRET in .env to a random secret of at least 32 bytes.");
+if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ADMIN_EMAIL)) throw new Error("Set ADMIN_EMAIL in .env to a valid email address.");
+if (Buffer.byteLength(ADMIN_PASSWORD, "utf8") < 12 || Buffer.byteLength(ADMIN_PASSWORD, "utf8") > 72) throw new Error("Set ADMIN_PASSWORD in .env to a unique password between 12 and 72 bytes.");
+if (ADMIN_PASSWORD === JWT_SECRET) throw new Error("ADMIN_PASSWORD and JWT_SECRET must be different.");
+
+const userSchema = new mongoose.Schema({
+  name: { type: String, trim: true, maxlength: 60, default: "" },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 254 },
+  passwordHash: { type: String, required: true, select: false },
+  role: { type: String, enum: ["user", "admin"], default: "user", required: true }
+}, { timestamps: true });
+
+const articleSchema = new mongoose.Schema({
+  title: { type: String, required: true, trim: true, maxlength: 160 },
+  slug: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 180 },
+  excerpt: { type: String, required: true, trim: true, maxlength: 320 },
+  bodyHtml: { type: String, required: true, maxlength: 120000 },
+  category: { type: String, trim: true, maxlength: 50, default: "Reflection" },
+  tags: { type: [String], default: [] },
+  status: { type: String, enum: ["draft", "published"], default: "draft", required: true },
+  authorId: { type: mongoose.Schema.Types.ObjectId, ref: "NyloUser", required: true },
+  publishedAt: { type: Date, default: null }
+}, { timestamps: true });
+
+const User = mongoose.model("NyloUser", userSchema);
+const Article = mongoose.model("NyloArticle", articleSchema);
+const userDataSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: "NyloUser", required: true, unique: true },
+  payload: { type: mongoose.Schema.Types.Mixed, required: true, default: {} }
+}, { timestamps: true });
+const UserData = mongoose.model("NyloUserData", userDataSchema);
+
+const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", TRUST_PROXY_HOPS > 0 ? TRUST_PROXY_HOPS : false);
+const origins = String(process.env.CLIENT_ORIGIN || "http://localhost:5173").split(",").map(x => x.trim());
+app.use(helmet());
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || origins.includes(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true
+}));
+app.use(express.json({ limit: "400kb" }));
+app.use(cookieParser());
+app.use((req, res, next) => {
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) return next();
+  const origin = req.get("origin");
+  if (origin && !origins.includes(origin)) return res.status(403).json({ error: "This request origin is not allowed." });
+  if (!origin && req.get("sec-fetch-site") === "cross-site") return res.status(403).json({ error: "Cross-site requests are not allowed." });
+  return next();
+});
+
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: "draft-7", legacyHeaders: false });
+const publicRouter = express.Router();
+
+function sessionOptions() {
+  return { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: COOKIE_AGE };
+}
+function publicUser(user) {
+  return { id: String(user._id), name: user.name, email: user.email, role: user.role };
+}
+function setSession(res, user) {
+  const token = jwt.sign({ sub: String(user._id) }, JWT_SECRET, { expiresIn: "7d", issuer: "nylo-api", audience: "nylo-web" });
+  res.cookie(SESSION_COOKIE, token, sessionOptions());
+}
+function normalizeEmail(value) {
+  return String(value || "").trim().toLowerCase();
+}
+function safeSlug(value) {
+  return String(value || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 170);
+}
+function sanitizeBody(value) {
+  return sanitizeHtml(String(value || ""), {
+    allowedTags: ["p", "div", "br", "h2", "h3", "h4", "ul", "ol", "li", "strong", "b", "em", "i", "blockquote", "a", "hr", "pre", "code"],
+    allowedAttributes: { a: ["href", "target", "rel"] },
+    allowedSchemes: ["http", "https", "mailto"],
+    transformTags: { a: sanitizeHtml.simpleTransform("a", { rel: "noopener noreferrer" }) }
+  }).trim();
+}
+function plainText(html) {
+  return String(html || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+}
+function articleDto(item, full = false) {
+  const out = {
+    id: String(item._id), title: item.title, slug: item.slug, excerpt: item.excerpt,
+    category: item.category, tags: item.tags, status: item.status,
+    publishedAt: item.publishedAt, updatedAt: item.updatedAt
+  };
+  if (full) out.bodyHtml = sanitizeBody(item.bodyHtml);
+  return out;
+}
+async function requireAuth(req, res, next) {
+  try {
+    const token = req.cookies[SESSION_COOKIE];
+    if (!token) return res.status(401).json({ error: "Sign in to continue." });
+    const claims = jwt.verify(token, JWT_SECRET, { issuer: "nylo-api", audience: "nylo-web" });
+    const user = await User.findById(claims.sub);
+    if (!user) return res.status(401).json({ error: "Your session has expired. Sign in again." });
+    req.user = user;
+    return next();
+  } catch {
+    return res.status(401).json({ error: "Your session has expired. Sign in again." });
+  }
+}
+function requireAdmin(req, res, next) {
+  if (req.user?.role !== "admin") return res.status(403).json({ error: "Admin access is required." });
+  return next();
+}
+
+app.get("/api/health", (_req, res) => res.json({ status: "ok", database: mongoose.connection.readyState === 1 ? "connected" : "disconnected" }));
+
+publicRouter.post("/register", authLimiter, async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || "");
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
+    const passwordBytes = Buffer.byteLength(password, "utf8");
+    if (passwordBytes < 12 || passwordBytes > 72) return res.status(400).json({ error: "Use a password between 12 and 72 bytes." });
+    if (name.length > 60) return res.status(400).json({ error: "Name must be 60 characters or fewer." });
+    const user = await User.create({ name, email, passwordHash: await bcrypt.hash(password, 12), role: "user" });
+    setSession(res, user);
+    return res.status(201).json({ user: publicUser(user) });
+  } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ error: "An account with that email already exists." });
+    return next(error);
+  }
+});
+
+publicRouter.post("/login", authLimiter, async (req, res, next) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || "");
+    if (Buffer.byteLength(password, "utf8") > 72) return res.status(401).json({ error: "Email or password did not match." });
+    const user = await User.findOne({ email }).select("+passwordHash");
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) return res.status(401).json({ error: "Email or password did not match." });
+    setSession(res, user);
+    return res.json({ user: publicUser(user) });
+  } catch (error) { return next(error); }
+});
+
+publicRouter.post("/logout", (_req, res) => {
+  res.clearCookie(SESSION_COOKIE, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/" });
+  return res.json({ ok: true });
+});
+
+publicRouter.get("/me", requireAuth, (req, res) => res.json({ user: publicUser(req.user) }));
+app.use("/api/auth", publicRouter);
+
+function cleanUserPayload(input) {
+  const source = input && typeof input === "object" ? input : {};
+  const dateOk = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const text = (value, max) => String(value || "").slice(0, max);
+  const checkIns = Array.isArray(source.checkIns) ? source.checkIns.slice(-365).filter(x => x && typeof x === "object" && !Array.isArray(x)).map(x => ({
+    id: text(x.id, 100), date: dateOk(x.date) ? x.date : "",
+    mood: Math.max(1, Math.min(10, Number(x.mood) || 1)),
+    energy: Math.max(1, Math.min(10, Number(x.energy) || 1)),
+    stress: Math.max(1, Math.min(10, Number(x.stress) || 1)),
+    sleepQuality: Math.max(1, Math.min(5, Number(x.sleepQuality) || 1)),
+    sleepHours: Math.max(0, Math.min(24, Number(x.sleepHours) || 0)),
+    emotions: Array.isArray(x.emotions) ? x.emotions.slice(0, 12).map(v => text(v, 30)) : [],
+    context: text(x.context, 1000), gratitude: text(x.gratitude, 300),
+    createdAt: text(x.createdAt, 40)
+  })).filter(x => x.id && x.date) : [];
+  const journalEntries = Array.isArray(source.journalEntries) ? source.journalEntries.slice(0, 300).filter(x => x && typeof x === "object" && !Array.isArray(x)).map(x => ({
+    id: text(x.id, 100), title: text(x.title, 100), content: text(x.content, 10000),
+    tags: Array.isArray(x.tags) ? x.tags.slice(0, 8).map(v => text(v, 30)) : [],
+    createdAt: text(x.createdAt, 40), updatedAt: text(x.updatedAt, 40)
+  })).filter(x => x.id && (x.title || x.content)) : [];
+  const activityLogs = Array.isArray(source.activityLogs) ? source.activityLogs.slice(0, 1000).filter(x => x && typeof x === "object" && !Array.isArray(x)).map(x => ({
+    id: text(x.id, 100), activityId: text(x.activityId, 80), activityTitle: text(x.activityTitle, 120),
+    completedAt: text(x.completedAt, 40), feeling: text(x.feeling, 300)
+  })).filter(x => x.id && x.activityTitle) : [];
+  const weeklyReflections = Array.isArray(source.weeklyReflections) ? source.weeklyReflections.slice(0, 52).filter(x => x && typeof x === "object" && !Array.isArray(x)).map(x => ({
+    weekStart: dateOk(x.weekStart) ? x.weekStart : "", wentWell: text(x.wentWell, 1000),
+    challenged: text(x.challenged, 1000), helped: text(x.helped, 1000),
+    nextWeek: text(x.nextWeek, 1000), updatedAt: text(x.updatedAt, 40)
+  })).filter(x => x.weekStart) : [];
+  const p = source.preferences && typeof source.preferences === "object" ? source.preferences : {};
+  const preferences = {
+    name: text(p.name, 50), wellnessGoal: text(p.wellnessGoal, 80),
+    reminderEnabled: Boolean(p.reminderEnabled),
+    reminderTime: /^\d{2}:\d{2}$/.test(String(p.reminderTime || "")) ? p.reminderTime : "20:00"
+  };
+  const payload = { checkIns, journalEntries, activityLogs, weeklyReflections, preferences };
+  if (JSON.stringify(payload).length > 350000) throw new Error("Your saved data is larger than the allowed size.");
+  return payload;
+}
+
+app.get("/api/me/data", requireAuth, async (req, res, next) => {
+  try {
+    const record = await UserData.findOne({ userId: req.user._id }).lean();
+    return res.json({ data: record?.payload || null });
+  } catch (error) { return next(error); }
+});
+
+app.put("/api/me/data", requireAuth, async (req, res, next) => {
+  try {
+    const payload = cleanUserPayload(req.body?.data);
+    const record = await UserData.findOneAndUpdate(
+      { userId: req.user._id },
+      { $set: { payload } },
+      { upsert: true, new: true, runValidators: true }
+    );
+    return res.json({ ok: true, updatedAt: record.updatedAt });
+  } catch (error) {
+    if (error.message === "Your saved data is larger than the allowed size.") return res.status(413).json({ error: error.message });
+    return next(error);
+  }
+});
+
+app.delete("/api/me/data", requireAuth, async (req, res, next) => {
+  try {
+    await UserData.deleteOne({ userId: req.user._id });
+    return res.json({ ok: true });
+  } catch (error) { return next(error); }
+});
+
+
+app.get("/api/articles", async (_req, res, next) => {
+  try {
+    const articles = await Article.find({ status: "published" }).sort({ publishedAt: -1 }).limit(50);
+    return res.json({ articles: articles.map(x => articleDto(x)) });
+  } catch (error) { return next(error); }
+});
+
+app.get("/api/articles/:slug", async (req, res, next) => {
+  try {
+    const article = await Article.findOne({ slug: req.params.slug, status: "published" });
+    if (!article) return res.status(404).json({ error: "Article not found." });
+    return res.json({ article: articleDto(article, true) });
+  } catch (error) { return next(error); }
+});
+
+const adminRouter = express.Router();
+adminRouter.use(requireAuth, requireAdmin);
+
+adminRouter.get("/articles", async (_req, res, next) => {
+  try {
+    const articles = await Article.find().sort({ updatedAt: -1 }).limit(100);
+    return res.json({ articles: articles.map(x => articleDto(x, true)) });
+  } catch (error) { return next(error); }
+});
+
+adminRouter.post("/articles", async (req, res, next) => {
+  try {
+    const title = String(req.body?.title || "").trim();
+    const bodyHtml = sanitizeBody(req.body?.bodyHtml);
+    const excerpt = String(req.body?.excerpt || plainText(bodyHtml).slice(0, 260)).trim();
+    const slug = safeSlug(req.body?.slug || title);
+    const status = req.body?.status === "published" ? "published" : "draft";
+    const category = String(req.body?.category || "Reflection").trim().slice(0, 50);
+    const tags = Array.isArray(req.body?.tags) ? req.body.tags.map(x => String(x).trim().slice(0, 30)).filter(Boolean).slice(0, 8) : [];
+    if (!title || title.length > 160 || !slug || !bodyHtml || bodyHtml.length > 120000 || !excerpt || excerpt.length > 320) return res.status(400).json({ error: "Add a title, excerpt, and article body within the length limits." });
+    const article = await Article.create({ title, slug, excerpt, bodyHtml, category, tags, status, authorId: req.user._id, publishedAt: status === "published" ? new Date() : null });
+    return res.status(201).json({ article: articleDto(article, true) });
+  } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ error: "That article URL is already in use. Choose another slug." });
+    return next(error);
+  }
+});
+
+adminRouter.put("/articles/:id", async (req, res, next) => {
+  try {
+    const article = await Article.findById(req.params.id);
+    if (!article) return res.status(404).json({ error: "Article not found." });
+    const title = String(req.body?.title || "").trim();
+    const bodyHtml = sanitizeBody(req.body?.bodyHtml);
+    const excerpt = String(req.body?.excerpt || plainText(bodyHtml).slice(0, 260)).trim();
+    const slug = safeSlug(req.body?.slug || title);
+    const status = req.body?.status === "published" ? "published" : "draft";
+    if (!title || title.length > 160 || !slug || !bodyHtml || bodyHtml.length > 120000 || !excerpt || excerpt.length > 320) return res.status(400).json({ error: "Add a title, excerpt, and article body within the length limits." });
+    article.title = title;
+    article.slug = slug;
+    article.excerpt = excerpt;
+    article.bodyHtml = bodyHtml;
+    article.category = String(req.body?.category || "Reflection").trim().slice(0, 50);
+    article.tags = Array.isArray(req.body?.tags) ? req.body.tags.map(x => String(x).trim().slice(0, 30)).filter(Boolean).slice(0, 8) : [];
+    article.status = status;
+    article.publishedAt = status === "published" ? (article.publishedAt || new Date()) : null;
+    await article.save();
+    return res.json({ article: articleDto(article, true) });
+  } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ error: "That article URL is already in use. Choose another slug." });
+    return next(error);
+  }
+});
+
+adminRouter.delete("/articles/:id", async (req, res, next) => {
+  try {
+    const result = await Article.findByIdAndDelete(req.params.id);
+    if (!result) return res.status(404).json({ error: "Article not found." });
+    return res.json({ ok: true });
+  } catch (error) { return next(error); }
+});
+app.use("/api/admin", adminRouter);
+
+app.use((error, _req, res, _next) => {
+  console.error(error?.message || "Request failed");
+  if (res.headersSent) return;
+  return res.status(500).json({ error: "The server could not complete that request. Please try again." });
+});
+
+const starterArticles = [
+  { title: "A softer way to check in", slug: "a-softer-way-to-check-in", category: "Self-reflection", excerpt: "A check-in is a pause to notice, not a test to pass.", bodyHtml: "<p>A daily check-in does not need to explain your whole day. It can begin with one honest word, one number, or a moment of quiet.</p><h2>Start with what you notice</h2><p>Try asking: what is present for me right now? You might notice energy, a feeling, or something that has been taking up space. There is no correct answer.</p><blockquote>You do not have to turn a feeling into a plan before you are allowed to notice it.</blockquote><p>Keep the record small enough to return to. Over time, your notes can help you remember what you were experiencing, in your own words.</p>" },
+  { title: "Patterns are invitations to get curious", slug: "patterns-are-invitations", category: "Understanding patterns", excerpt: "A repeated coincidence can be worth noticing without turning it into a rule.", bodyHtml: "<p>When two things appear together in your notes, it can be tempting to decide one caused the other. A personal journal can show what happened on the days you recorded; it cannot prove why.</p><h2>Try a curious question</h2><p>Instead of a conclusion, consider a question: what else was different that week? Was there enough information to compare? How might this look another month from now?</p><p>Use patterns as prompts for reflection, not predictions or labels. Your experience is more detailed than a chart.</p>" },
+  { title: "Make room for one small pause", slug: "one-small-pause", category: "Gentle practices", excerpt: "A few unhurried breaths can create a small moment to notice what you need.", bodyHtml: "<p>If it feels comfortable, let your feet rest on the floor and soften your shoulders. Take a slow breath in and let it leave at its own pace.</p><p>There is no need to force a deep breath or keep a count. If focusing on breathing does not feel right, look around and name a few things you can see instead.</p><h2>Keep it yours</h2><p>You can stop whenever you want. This is a small pause, not a treatment or a promise about how you will feel afterward.</p>" }
+];
+
+async function bootstrap() {
+  await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 12000 });
+  let admin = await User.findOne({ email: ADMIN_EMAIL });
+  if (!admin) {
+    admin = await User.create({ name: "Nylo editor", email: ADMIN_EMAIL, passwordHash: await bcrypt.hash(ADMIN_PASSWORD, 12), role: "admin" });
+  } else if (admin.role !== "admin") {
+    admin.role = "admin";
+    admin.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 12);
+    admin.name = admin.name || "Nylo editor";
+    await admin.save();
+  }
+  for (const article of starterArticles) {
+    await Article.updateOne({ slug: article.slug }, { $setOnInsert: { ...article, status: "published", tags: ["Nylo", article.category], authorId: admin._id, publishedAt: new Date() } }, { upsert: true });
+  }
+  app.listen(PORT, () => console.log("Nylo API listening on http://localhost:" + PORT));
+}
+
+bootstrap().catch(error => {
+  console.error("Nylo API could not start. Check configuration and MongoDB connectivity.", error?.name || "Error");
+  process.exit(1);
+});

@@ -1,33 +1,46 @@
 # Nylo
 
-Nylo is a responsive self-reflection prototype for daily check-ins, journaling, gentle activity experiments, and weekly review.
+A calm self-reflection app for daily check-ins, journaling, gentle activities, weekly review, reading, and crisis support.
+
+## Stack
+- Vite and vanilla JavaScript/CSS
+- Express API, MongoDB/Mongoose storage
+- bcrypt password hashing, signed HTTP-only session cookies
+- Server-enforced admin role for publishing
+
+## MongoDB setup
+MongoDB uses a server-side **connection URI**, not a browser API key. Copy `.env.example` to `.env`, then set:
+- `MONGODB_URI`: your MongoDB connection string
+- `JWT_SECRET`: a random secret, at least 32 characters
+- `ADMIN_EMAIL` and `ADMIN_PASSWORD`: the private editor account (password 12–72 bytes)
+
+The API creates the admin on first connection. Public sign-up can only create regular users. `.env` is Git-ignored. Keep credentials out of frontend variables and source control. Restrict MongoDB network access.
+
+Run `npm run config:check` to check the required settings without printing their values. If the app sits behind a reverse proxy, set `TRUST_PROXY_HOPS` to the exact number of trusted proxy hops; keep it at `0` for local development.
 
 ## Run locally
+After filling in `.env`, use two terminals:
 
 ```sh
 npm install
+npm run api:watch
+```
+
+```sh
 npm run dev
 ```
 
-Create a production bundle with `npm run build`.
+Open the Vite URL. Vite proxies `/api` to Express. Without a working MongoDB connection, guest mode still runs with data saved in that browser; login, sync, and publishing need the API and database.
 
-## What is implemented
+Build the web app with `npm run build`. For deployment, configure `CLIENT_ORIGIN`, HTTPS and secure cookies, and a restricted database URI.
 
-- Daily mood, energy, stress, sleep, emotions, context, and gratitude check-ins
-- Journal create, edit, delete, tags, search, and guided prompts
-- Mood chart, check-in history, and a deterministic sleep/stress observation
-- Optional wellness activities with personal notes
-- Weekly averages and a saved weekly reflection
-- Profile preferences, local data export, and local data deletion
+## Included
+- Mood, energy, stress, sleep and emotion check-ins; seven-day mood strip and insights
+- Journal, activity ideas, and weekly review
+- MongoDB-backed registration, sign-in, logout, and per-user reflection sync
+- Starter reading collection and Medium-like admin authoring/publishing screen
+- Crisis-support page with region-labeled official phone resources
 - Responsive desktop and mobile layouts
-- A supportive safety notice for selected crisis-related phrases
 
-The app starts with empty history; it does not seed example wellness data. Pattern observations use recorded check-ins and explain their limits.
-
-## Current storage and security boundary
-
-This build stores entries in this browser's localStorage. There is no registration, login, cloud sync, backend, AI service, or account-level authorization configured. Anyone using the same browser profile may be able to access this data. Do not treat the current build as secure storage for sensitive production use.
-
-The supplied blueprint's React, TypeScript, Supabase Auth, Express, PostgreSQL, and Prisma stack could not be installed because npm registry DNS was unavailable in the project environment. The working prototype therefore stays on the existing Vite starter and uses browser-native JavaScript and CSS. Before multi-user or cross-device use, migrate to the blueprint stack, add server-side ownership checks for every user record, and configure secure authentication and database storage.
-
-Nylo is a self-reflection and wellness tool, not a clinical or crisis service. It does not diagnose, treat, or monitor a person's safety.
+## Care and privacy
+Nylo is a self-reflection tool, not clinical care. It does not diagnose, treat, monitor safety, or replace professional help. Crisis links are region-specific; use local emergency services in an immediate emergency. Guest data stays in the browser. Signed-in data is sent to the configured MongoDB database through the Nylo API.
