@@ -50,6 +50,29 @@ const userDataSchema = new mongoose.Schema({
   payload: { type: mongoose.Schema.Types.Mixed, required: true, default: {} }
 }, { timestamps: true });
 const UserData = mongoose.model("NyloUserData", userDataSchema);
+const activitySessionSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: "NyloUser", required: true, index: true },
+  activityId: { type: String, required: true, maxlength: 40 },
+  title: { type: String, required: true, maxlength: 120 },
+  startedAt: { type: Date, required: true },
+  requiredSeconds: { type: Number, required: true, min: 60, max: 600 },
+  expiresAt: { type: Date, required: true },
+  completedAt: { type: Date, default: null },
+  feeling: { type: String, maxlength: 300, default: "" }
+}, { timestamps: true });
+activitySessionSchema.index({ userId: 1, startedAt: -1 });
+activitySessionSchema.index({ userId: 1 }, { unique: true, partialFilterExpression: { completedAt: null } });
+const ActivitySession = mongoose.model("NyloActivitySession", activitySessionSchema);
+const activities = {
+  breath: { title: "A breathing pause", minutes: 2 },
+  notice: { title: "Notice what is here", minutes: 1 },
+  walk: { title: "Step outside", minutes: 10 },
+  stretch: { title: "Unfold and stretch", minutes: 5 },
+  thanks: { title: "One thing to keep", minutes: 3 },
+  write: { title: "Clear a little space", minutes: 5 },
+  screen: { title: "A screen-free moment", minutes: 10 },
+  wind: { title: "A softer landing", minutes: 5 }
+};
 
 const app = express();
 app.disable("x-powered-by");
@@ -190,10 +213,6 @@ function cleanUserPayload(input) {
     tags: Array.isArray(x.tags) ? x.tags.slice(0, 8).map(v => text(v, 30)) : [],
     createdAt: text(x.createdAt, 40), updatedAt: text(x.updatedAt, 40)
   })).filter(x => x.id && (x.title || x.content)) : [];
-  const activityLogs = Array.isArray(source.activityLogs) ? source.activityLogs.slice(0, 1000).filter(x => x && typeof x === "object" && !Array.isArray(x)).map(x => ({
-    id: text(x.id, 100), activityId: text(x.activityId, 80), activityTitle: text(x.activityTitle, 120),
-    completedAt: text(x.completedAt, 40), feeling: text(x.feeling, 300)
-  })).filter(x => x.id && x.activityTitle) : [];
   const weeklyReflections = Array.isArray(source.weeklyReflections) ? source.weeklyReflections.slice(0, 52).filter(x => x && typeof x === "object" && !Array.isArray(x)).map(x => ({
     weekStart: dateOk(x.weekStart) ? x.weekStart : "", wentWell: text(x.wentWell, 1000),
     challenged: text(x.challenged, 1000), helped: text(x.helped, 1000),
@@ -205,15 +224,20 @@ function cleanUserPayload(input) {
     reminderEnabled: Boolean(p.reminderEnabled),
     reminderTime: /^\d{2}:\d{2}$/.test(String(p.reminderTime || "")) ? p.reminderTime : "20:00"
   };
-  const payload = { checkIns, journalEntries, activityLogs, weeklyReflections, preferences };
+  // Activity history is written only by the server-timed completion endpoints.
+  const payload = { checkIns, journalEntries, activityLogs: [], weeklyReflections, preferences };
   if (JSON.stringify(payload).length > 350000) throw new Error("Your saved data is larger than the allowed size.");
   return payload;
 }
 
 app.get("/api/me/data", requireAuth, async (req, res, next) => {
   try {
-    const record = await UserData.findOne({ userId: req.user._id }).lean();
-    return res.json({ data: record?.payload || null });
+    const [record, sessions] = await Promise.all([
+      UserData.findOne({ userId: req.user._id }).lean(),
+      ActivitySession.find({ userId: req.user._id, completedAt: { $ne: null } }).sort({ completedAt: -1 }).limit(1000).lean()
+    ]);
+    const activityLogs = sessions.map(x => ({ id: String(x._id), activityId: x.activityId, activityTitle: x.title, completedAt: x.completedAt.toISOString(), feeling: x.feeling || "" }));
+    return res.json({ data: record ? { ...record.payload, activityLogs } : null });
   } catch (error) { return next(error); }
 });
 
@@ -234,8 +258,56 @@ app.put("/api/me/data", requireAuth, async (req, res, next) => {
 
 app.delete("/api/me/data", requireAuth, async (req, res, next) => {
   try {
-    await UserData.deleteOne({ userId: req.user._id });
+    await Promise.all([UserData.deleteOne({ userId: req.user._id }), ActivitySession.deleteMany({ userId: req.user._id })]);
     return res.json({ ok: true });
+  } catch (error) { return next(error); }
+});
+
+app.get("/api/me/activities/active", requireAuth, async (req, res, next) => {
+  try {
+    const session = await ActivitySession.findOne({ userId: req.user._id, completedAt: null, expiresAt: { $gt: new Date() } }).sort({ startedAt: -1 }).lean();
+    return res.json({ session: session ? { id: String(session._id), activityId: session.activityId, title: session.title, startedAt: session.startedAt, requiredSeconds: session.requiredSeconds, expiresAt: session.expiresAt } : null });
+  } catch (error) { return next(error); }
+});
+
+app.post("/api/me/activities/:activityId/start", requireAuth, async (req, res, next) => {
+  try {
+    const activity = Object.hasOwn(activities, req.params.activityId) ? activities[req.params.activityId] : null;
+    if (!activity) return res.status(404).json({ error: "That activity is not available." });
+    const now = new Date();
+    await ActivitySession.deleteMany({ userId: req.user._id, completedAt: null, expiresAt: { $lte: now } });
+    const existing = await ActivitySession.findOne({ userId: req.user._id, completedAt: null, expiresAt: { $gt: now } }).sort({ startedAt: -1 }).lean();
+    if (existing) return res.status(409).json({ error: "Finish or resume your current activity before starting another one.", session: { id: String(existing._id), activityId: existing.activityId, title: existing.title, startedAt: existing.startedAt, requiredSeconds: existing.requiredSeconds, expiresAt: existing.expiresAt } });
+    const requiredSeconds = activity.minutes * 60;
+    const session = await ActivitySession.create({ userId: req.user._id, activityId: req.params.activityId, title: activity.title, startedAt: now, requiredSeconds, expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000) });
+    return res.status(201).json({ session: { id: String(session._id), activityId: session.activityId, title: session.title, startedAt: session.startedAt, requiredSeconds: session.requiredSeconds, expiresAt: session.expiresAt } });
+  } catch (error) {
+    if (error?.code === 11000) {
+      const existing = await ActivitySession.findOne({ userId: req.user._id, completedAt: null, expiresAt: { $gt: new Date() } }).sort({ startedAt: -1 }).lean();
+      if (existing) return res.status(409).json({ error: "Finish or resume your current activity before starting another one.", session: { id: String(existing._id), activityId: existing.activityId, title: existing.title, startedAt: existing.startedAt, requiredSeconds: existing.requiredSeconds, expiresAt: existing.expiresAt } });
+    }
+    return next(error);
+  }
+});
+
+app.post("/api/me/activities/:activityId/complete", requireAuth, async (req, res, next) => {
+  try {
+    if (req.body?.confirmCompleted !== true) return res.status(400).json({ error: "Confirm that you completed the activity to record it." });
+    const sessionId = String(req.body?.sessionId || "");
+    if (!mongoose.isValidObjectId(sessionId)) return res.status(400).json({ error: "Start this activity before marking it complete." });
+    const session = await ActivitySession.findOne({ _id: sessionId, userId: req.user._id, activityId: req.params.activityId, completedAt: null });
+    if (!session) return res.status(404).json({ error: "This activity session is no longer available. Start it again to continue." });
+    const now = new Date();
+    if (session.expiresAt <= now) return res.status(410).json({ error: "This activity session expired. Start again when you’re ready." });
+    const eligibleAt = new Date(now.getTime() - session.requiredSeconds * 1000);
+    if (session.startedAt > eligibleAt) return res.status(409).json({ error: "Give this activity its full time before recording completion." });
+    const completed = await ActivitySession.findOneAndUpdate(
+      { _id: session._id, userId: req.user._id, completedAt: null, expiresAt: { $gt: now }, startedAt: { $lte: eligibleAt } },
+      { $set: { completedAt: now, feeling: String(req.body?.feeling || "").trim().slice(0, 300) } },
+      { new: true }
+    );
+    if (!completed) return res.status(409).json({ error: "This activity was already recorded or is no longer active." });
+    return res.json({ log: { id: String(completed._id), activityId: completed.activityId, activityTitle: completed.title, completedAt: completed.completedAt.toISOString(), feeling: completed.feeling || "" } });
   } catch (error) { return next(error); }
 });
 
@@ -332,14 +404,15 @@ const starterArticles = [
 
 async function bootstrap() {
   await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 12000 });
-  let admin = await User.findOne({ email: ADMIN_EMAIL });
+  let admin = await User.findOne({ email: ADMIN_EMAIL }).select("+passwordHash");
   if (!admin) {
     admin = await User.create({ name: "Nylo editor", email: ADMIN_EMAIL, passwordHash: await bcrypt.hash(ADMIN_PASSWORD, 12), role: "admin" });
-  } else if (admin.role !== "admin") {
-    admin.role = "admin";
-    admin.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 12);
-    admin.name = admin.name || "Nylo editor";
-    await admin.save();
+  } else {
+    let changed = false;
+    if (admin.role !== "admin") { admin.role = "admin"; changed = true; }
+    if (!(await bcrypt.compare(ADMIN_PASSWORD, admin.passwordHash))) { admin.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 12); changed = true; }
+    if (!admin.name) { admin.name = "Nylo editor"; changed = true; }
+    if (changed) await admin.save();
   }
   for (const article of starterArticles) {
     await Article.updateOne({ slug: article.slug }, { $setOnInsert: { ...article, status: "published", tags: ["Nylo", article.category], authorId: admin._id, publishedAt: new Date() } }, { upsert: true });
@@ -351,3 +424,4 @@ bootstrap().catch(error => {
   console.error("Nylo API could not start. Check configuration and MongoDB connectivity.", error?.name || "Error");
   process.exit(1);
 });
+
