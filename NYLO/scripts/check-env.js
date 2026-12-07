@@ -14,6 +14,9 @@ if (!fs.existsSync(envPath)) {
   const required = ["MONGODB_URI", "JWT_SECRET", "ADMIN_EMAIL", "ADMIN_PASSWORD"];
   for (const key of required) if (!String(config[key] || "").trim()) failures.push(`Missing ${key}.`);
 
+  const port = Number(config.PORT || 4000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) failures.push("PORT must be an integer from 1 to 65535.");
+
   const mongoUri = String(config.MONGODB_URI || "").trim();
   if (mongoUri && !/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) failures.push("MONGODB_URI must use mongodb:// or mongodb+srv://.");
 

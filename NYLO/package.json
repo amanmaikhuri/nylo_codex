@@ -4,12 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "node scripts/dev.js",
+    "dev:web": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "api": "node server/index.js",
-    "api:watch": "node --watch server/index.js",
-    "start:api": "node server/index.js",
+    "api": "node server/local.js",
+    "api:watch": "node --watch server/local.js",
+    "start:api": "node server/local.js",
     "config:check": "node scripts/check-env.js"
   },
   "devDependencies": {

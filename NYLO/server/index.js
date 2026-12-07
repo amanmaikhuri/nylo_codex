@@ -14,15 +14,21 @@ const MONGODB_URI = process.env.MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET;
 const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || "").trim().toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
-const TRUST_PROXY_HOPS = Math.max(0, Number(process.env.TRUST_PROXY_HOPS || 0));
+const configuredProxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+const RUNNING_ON_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_URL || process.env.VERCEL_ENV);
+const TRUST_PROXY_HOPS = RUNNING_ON_VERCEL ? Math.max(1, configuredProxyHops) : Math.max(0, configuredProxyHops);
 const SESSION_COOKIE = "nylo_session";
 const COOKIE_AGE = 7 * 24 * 60 * 60 * 1000;
 
-if (!MONGODB_URI || !/^mongodb(?:\+srv)?:\/\//i.test(MONGODB_URI)) throw new Error("Set MONGODB_URI in .env to a valid MongoDB connection URI.");
-if (!JWT_SECRET || Buffer.byteLength(JWT_SECRET, "utf8") < 32) throw new Error("Set JWT_SECRET in .env to a random secret of at least 32 bytes.");
-if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ADMIN_EMAIL)) throw new Error("Set ADMIN_EMAIL in .env to a valid email address.");
-if (Buffer.byteLength(ADMIN_PASSWORD, "utf8") < 12 || Buffer.byteLength(ADMIN_PASSWORD, "utf8") > 72) throw new Error("Set ADMIN_PASSWORD in .env to a unique password between 12 and 72 bytes.");
-if (ADMIN_PASSWORD === JWT_SECRET) throw new Error("ADMIN_PASSWORD and JWT_SECRET must be different.");
+function validateRuntimeConfig() {
+  const missing = ["MONGODB_URI", "JWT_SECRET", "ADMIN_EMAIL", "ADMIN_PASSWORD"].filter(key => !String(process.env[key] || "").trim());
+  if (missing.length) throw Object.assign(new Error("Nylo is missing server environment variables: " + missing.join(", ") + ". Add them in Vercel Project Settings and redeploy."), { statusCode: 503, isConfigurationError: true });
+  if (!/^mongodb(?:\+srv)?:\/\//i.test(MONGODB_URI)) throw Object.assign(new Error("MONGODB_URI must be a valid MongoDB connection URI."), { statusCode: 503, isConfigurationError: true });
+  if (Buffer.byteLength(JWT_SECRET, "utf8") < 32) throw Object.assign(new Error("JWT_SECRET must be at least 32 bytes."), { statusCode: 503, isConfigurationError: true });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ADMIN_EMAIL)) throw Object.assign(new Error("ADMIN_EMAIL must be a valid email address."), { statusCode: 503, isConfigurationError: true });
+  if (Buffer.byteLength(ADMIN_PASSWORD, "utf8") < 12 || Buffer.byteLength(ADMIN_PASSWORD, "utf8") > 72) throw Object.assign(new Error("ADMIN_PASSWORD must be between 12 and 72 bytes."), { statusCode: 503, isConfigurationError: true });
+  if (ADMIN_PASSWORD === JWT_SECRET) throw Object.assign(new Error("ADMIN_PASSWORD and JWT_SECRET must be different."), { statusCode: 503, isConfigurationError: true });
+}
 
 const userSchema = new mongoose.Schema({
   name: { type: String, trim: true, maxlength: 60, default: "" },
@@ -77,7 +83,9 @@ const activities = {
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", TRUST_PROXY_HOPS > 0 ? TRUST_PROXY_HOPS : false);
-const origins = String(process.env.CLIENT_ORIGIN || "http://localhost:5173").split(",").map(x => x.trim());
+const origins = String(process.env.CLIENT_ORIGIN || "http://localhost:5173").split(",").map(x => {
+  try { return new URL(x.trim()).origin; } catch { return ""; }
+}).filter(Boolean);
 app.use(helmet());
 app.use(cors({
   origin(origin, callback) {
@@ -88,11 +96,17 @@ app.use(cors({
 }));
 app.use(express.json({ limit: "400kb" }));
 app.use(cookieParser());
+function isSameOrigin(origin, req) {
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === req.get("host") && parsed.protocol === `${req.protocol}:`;
+  } catch { return false; }
+}
 app.use((req, res, next) => {
   if (!["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) return next();
   const origin = req.get("origin");
-  if (origin && !origins.includes(origin)) return res.status(403).json({ error: "This request origin is not allowed." });
-  if (!origin && req.get("sec-fetch-site") === "cross-site") return res.status(403).json({ error: "Cross-site requests are not allowed." });
+  if (origin && !origins.includes(origin) && !isSameOrigin(origin, req)) return res.status(403).json({ error: "This request origin is not allowed." });
+  if (!origin) return res.status(403).json({ error: "This request is missing its browser origin. Reload Nylo and try again." });
   return next();
 });
 
@@ -100,7 +114,7 @@ const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHea
 const publicRouter = express.Router();
 
 function sessionOptions() {
-  return { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: COOKIE_AGE };
+  return { httpOnly: true, secure: RUNNING_ON_VERCEL || process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: COOKIE_AGE };
 }
 function publicUser(user) {
   return { id: String(user._id), name: user.name, email: user.email, role: user.role };
@@ -153,7 +167,53 @@ function requireAdmin(req, res, next) {
   return next();
 }
 
-app.get("/api/health", (_req, res) => res.json({ status: "ok", database: mongoose.connection.readyState === 1 ? "connected" : "disconnected" }));
+app.get("/api/health", (_req, res) => res.json({ status: "ok", database: mongoose.connection.readyState === 1 ? "connected" : "idle" }));
+
+let databaseReady = null;
+let starterArticlesReady = null;
+async function initializeDatabase() {
+  validateRuntimeConfig();
+  if (mongoose.connection.readyState !== 1) {
+    await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 10000, maxPoolSize: 5, minPoolSize: 0 });
+  }
+  let admin = await User.findOne({ email: ADMIN_EMAIL }).select("+passwordHash");
+  if (!admin) {
+    try {
+      admin = await User.create({ name: "Nylo editor", email: ADMIN_EMAIL, passwordHash: await bcrypt.hash(ADMIN_PASSWORD, 12), role: "admin" });
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+      admin = await User.findOne({ email: ADMIN_EMAIL }).select("+passwordHash");
+      if (!admin) throw error;
+    }
+  } else {
+    let changed = false;
+    if (admin.role !== "admin") { admin.role = "admin"; changed = true; }
+    if (!(await bcrypt.compare(ADMIN_PASSWORD, admin.passwordHash))) { admin.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 12); changed = true; }
+    if (!admin.name) { admin.name = "Nylo editor"; changed = true; }
+    if (changed) await admin.save();
+  }
+}
+async function seedStarterArticles() {
+  const admin = await User.findOne({ email: ADMIN_EMAIL }).select("_id");
+  if (!admin) throw new Error("Nylo editor account is unavailable.");
+  await Promise.all(starterArticles.map(async article => {
+    try {
+      await Article.updateOne({ slug: article.slug }, { $setOnInsert: { ...article, status: "published", tags: ["Nylo", article.category], authorId: admin._id, publishedAt: new Date() } }, { upsert: true });
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+    }
+  }));
+}
+function ensureDatabase(_req, _res, next) {
+  if (databaseReady && mongoose.connection.readyState !== 1) { databaseReady = null; starterArticlesReady = null; }
+  if (!databaseReady) databaseReady = initializeDatabase().catch(error => { databaseReady = null; throw error; });
+  databaseReady.then(() => next(), next);
+}
+function ensureStarterArticles(_req, _res, next) {
+  if (!starterArticlesReady) starterArticlesReady = seedStarterArticles().catch(error => { starterArticlesReady = null; throw error; });
+  starterArticlesReady.then(() => next(), next);
+}
+app.use("/api", ensureDatabase);
 
 publicRouter.post("/register", authLimiter, async (req, res, next) => {
   try {
@@ -312,14 +372,14 @@ app.post("/api/me/activities/:activityId/complete", requireAuth, async (req, res
 });
 
 
-app.get("/api/articles", async (_req, res, next) => {
+app.get("/api/articles", ensureStarterArticles, async (_req, res, next) => {
   try {
     const articles = await Article.find({ status: "published" }).sort({ publishedAt: -1 }).limit(50);
     return res.json({ articles: articles.map(x => articleDto(x)) });
   } catch (error) { return next(error); }
 });
 
-app.get("/api/articles/:slug", async (req, res, next) => {
+app.get("/api/articles/:slug", ensureStarterArticles, async (req, res, next) => {
   try {
     const article = await Article.findOne({ slug: req.params.slug, status: "published" });
     if (!article) return res.status(404).json({ error: "Article not found." });
@@ -328,7 +388,7 @@ app.get("/api/articles/:slug", async (req, res, next) => {
 });
 
 const adminRouter = express.Router();
-adminRouter.use(requireAuth, requireAdmin);
+adminRouter.use(requireAuth, requireAdmin, ensureStarterArticles);
 
 adminRouter.get("/articles", async (_req, res, next) => {
   try {
@@ -391,8 +451,22 @@ adminRouter.delete("/articles/:id", async (req, res, next) => {
 app.use("/api/admin", adminRouter);
 
 app.use((error, _req, res, _next) => {
-  console.error(error?.message || "Request failed");
   if (res.headersSent) return;
+  if (error?.isConfigurationError) {
+    console.error("Nylo API configuration error:", error.message);
+    return res.status(503).json({ error: error.message, code: "NYLO_CONFIGURATION" });
+  }
+  if (error?.type === "entity.too.large") return res.status(413).json({ error: "That request is too large." });
+  if (error?.type === "entity.parse.failed") return res.status(400).json({ error: "That request could not be read. Please try again." });
+  const nestedNetworkCodes = [...(error?.reason?.servers?.values?.() || [])]
+    .map(server => server.error?.cause?.code || server.error?.code)
+    .filter(code => typeof code === "string" && /^[A-Z0-9_]+$/.test(code));
+  const safeCode = error?.code && /^[A-Z0-9_]+$/.test(error.code) ? error.code : "";
+  const diagnosticCodes = [...new Set([safeCode, ...nestedNetworkCodes])].filter(Boolean).slice(0, 4).join(",");
+  console.error("Nylo API request failed:", error?.name || "Error", diagnosticCodes);
+  if (mongoose.connection.readyState !== 1 && (error?.name?.includes("Mongo") || error?.name?.includes("Mongoose"))) {
+    return res.status(503).json({ error: "Nylo couldn’t connect to its database. Check MongoDB network access and the server configuration, then try again." });
+  }
   return res.status(500).json({ error: "The server could not complete that request. Please try again." });
 });
 
@@ -402,26 +476,5 @@ const starterArticles = [
   { title: "Make room for one small pause", slug: "one-small-pause", category: "Gentle practices", excerpt: "A few unhurried breaths can create a small moment to notice what you need.", bodyHtml: "<p>If it feels comfortable, let your feet rest on the floor and soften your shoulders. Take a slow breath in and let it leave at its own pace.</p><p>There is no need to force a deep breath or keep a count. If focusing on breathing does not feel right, look around and name a few things you can see instead.</p><h2>Keep it yours</h2><p>You can stop whenever you want. This is a small pause, not a treatment or a promise about how you will feel afterward.</p>" }
 ];
 
-async function bootstrap() {
-  await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 12000 });
-  let admin = await User.findOne({ email: ADMIN_EMAIL }).select("+passwordHash");
-  if (!admin) {
-    admin = await User.create({ name: "Nylo editor", email: ADMIN_EMAIL, passwordHash: await bcrypt.hash(ADMIN_PASSWORD, 12), role: "admin" });
-  } else {
-    let changed = false;
-    if (admin.role !== "admin") { admin.role = "admin"; changed = true; }
-    if (!(await bcrypt.compare(ADMIN_PASSWORD, admin.passwordHash))) { admin.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 12); changed = true; }
-    if (!admin.name) { admin.name = "Nylo editor"; changed = true; }
-    if (changed) await admin.save();
-  }
-  for (const article of starterArticles) {
-    await Article.updateOne({ slug: article.slug }, { $setOnInsert: { ...article, status: "published", tags: ["Nylo", article.category], authorId: admin._id, publishedAt: new Date() } }, { upsert: true });
-  }
-  app.listen(PORT, () => console.log("Nylo API listening on http://localhost:" + PORT));
-}
-
-bootstrap().catch(error => {
-  console.error("Nylo API could not start. Check configuration and MongoDB connectivity.", error?.name || "Error");
-  process.exit(1);
-});
+export default app;
 
